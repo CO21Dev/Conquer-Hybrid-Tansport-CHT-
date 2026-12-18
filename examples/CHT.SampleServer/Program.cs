@@ -1,25 +1,49 @@
+using System.Buffers.Binary;
 using System.Net;
-using CHT.Core;
+using CHT;
 using CHT.Conquer;
 
-var options = new ChtServerOptions
+// Tiny demo: a login port and a game port that just print what comes in.
+// Not a real server, there's no account check or anything. It's here so you can see the wiring.
+
+var login = new ChtServer(new ChtServerOptions
 {
+    Name = "Login",
+    EndPoint = new IPEndPoint(IPAddress.Any, 9958),
+    ReceiveBufferSize = 1024,
+    IsIdle = _ => true, // a login connection only lives a few seconds
+    IdleSeconds = 60,
+});
+login.PipelineFactory = ConquerPipelines.Login;
+login.OnPacket = (client, packet) =>
+{
+    var type = BinaryPrimitives.ReadUInt16LittleEndian(packet[2..]);
+    Console.WriteLine($"[login] {client} sent packet {type} ({packet.Length} bytes)");
+    // a real server checks the account here, sends the 1055 answer, and the client hangs up on its own
+};
+login.OnDisconnect = client => Console.WriteLine($"[login] {client} gone ({client.Reason})");
+
+var game = new ChtServer(new ChtServerOptions
+{
+    Name = "Game",
     EndPoint = new IPEndPoint(IPAddress.Any, 5816),
-    PacketFramer = new ConquerPacketFramer(),
-    MaxPacketSize = 16 * 1024,
-    MaxBufferedBytesPerClient = 64 * 1024
-};
-
-await using var server = new ChtServer(options);
-server.ClientConnected += client => Console.WriteLine($"Connected: {client.RemoteEndPoint}");
-server.ClientDisconnected += (client, error) => Console.WriteLine($"Disconnected: {client.RemoteEndPoint}{(error == null ? string.Empty : $" ({error.Message})")}");
-server.PacketReceived += (client, packet) =>
+    // drop connections that never finish the key exchange
+    IsIdle = c => c.Pipeline?.Handshake?.IsComplete != true,
+    IdleSeconds = 30,
+});
+game.PipelineFactory = c => ConquerPipelines.Game(c);
+game.OnConnect = client => Console.WriteLine($"[game] {client} connected, key exchange started");
+game.OnPacket = (client, packet) =>
 {
-    Console.WriteLine($"Received {packet.Length} bytes from {client.RemoteEndPoint}");
-    // Pass the packet to the server's existing protocol and game logic here.
+    var type = BinaryPrimitives.ReadUInt16LittleEndian(packet[2..]);
+    Console.WriteLine($"[game] {client} sent packet {type} ({packet.Length} bytes)");
+    // copy it if you hand it to another thread: packet.ToArray()
 };
+game.OnDisconnect = client => Console.WriteLine($"[game] {client} gone ({client.Reason}: {client.CloseReason})");
 
-await server.StartAsync();
-Console.WriteLine($"CHT listening on {options.EndPoint}. Press Enter to stop.");
+login.Start();
+game.Start();
+Console.WriteLine("Listening on 9958 (login) and 5816 (game). Enter to stop.");
 Console.ReadLine();
-await server.StopAsync();
+game.Shutdown(TimeSpan.FromSeconds(5));
+login.Shutdown(TimeSpan.FromSeconds(5));

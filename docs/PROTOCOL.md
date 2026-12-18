@@ -1,57 +1,49 @@
-# Protocol responsibilities and compatibility
+# Protocol notes
 
-CHT is a transport layer, not a universal Conquer Online protocol implementation. Conquer Online server sources and client revisions may differ in packet headers, byte order, encryption, handshakes, and connection-transfer behavior. Compatibility must be established against a specific client build.
+CHT gets you from raw TCP to whole, decrypted packets. Everything after that (what the packets mean, accounts,
+characters, game logic) is your server's job.
 
-## What CHT handles
+## How a read gets handled
 
-- Accepting TCP connections.
-- Receiving bytes from each connection.
-- Accumulating bytes until complete framed packets are available.
-- Delivering complete packets to the host application.
-- Queueing outgoing packets and sending them in order for each connection.
-- Handling partial socket sends.
-- Applying configured receive, packet, and pending-send limits.
-- Closing connections and reporting lifecycle events.
+1. Bytes come in on the socket.
+2. If there's a handshake that isn't done (the game key exchange), it gets the bytes first. It only decrypts the bytes
+   that belong to it, then switches the key. Whatever is left in that read is already under the new key.
+3. The rest is decrypted in place.
+4. The framer reads the length and cuts out whole packets. A half packet is kept for the next read.
+5. Each packet goes to `OnPacket`.
 
-## What the host server must handle
+Sending is the other way around: `Send` encrypts and queues under the connection's lock, and the queue goes out in
+order, finishing partial sends.
 
-- Exact client-revision protocol rules.
-- Encryption, key exchange, and handshake sequencing.
-- Login, authentication, account security, and character selection.
-- Packet decoding, validation, dispatch, and game logic.
-- Player objects, session ownership, and game-loop scheduling.
-- Login-to-game or game-to-map transfer tokens and validation.
-- IP restrictions, rate limits, abuse detection, and application-level timeouts.
-- Logging, metrics, and operational monitoring appropriate to the deployment.
+## What's built in
 
-## Included packet framer
+| Piece | Used for |
+| --- | --- |
+| `AuthCipher` | login port, both ways (and the game port on old clients) |
+| `BlowfishCfb64` | game port, 5017 and up. Same output as OpenSSL `BF_cfb64_encrypt` |
+| `DhKeyExchange` + `GameHandshake` | the game port key exchange (server talks first) |
+| `ConquerFramer.Login` | ushort length at the start, length counts the whole packet |
+| `ConquerFramer.Game` | same, plus the 8 byte seal the length doesn't count |
 
-`CHT.Conquer.ConquerPacketFramer` delegates to a two-byte total-length prefix framer. By default, the length is read as little-endian. Pass `bigEndianLength: true` to read it as big-endian:
+## Adding another client version
+
+If your client does something different, you don't need to touch the core. Write your own pieces and build a
+`PacketPipeline` with them:
+
+- `IStreamCipher` for a different cipher (Encrypt and Decrypt in place, keep your own state between calls).
+- `IPacketFramer` for a different header. Return `NeedMoreData` until you can read the length, `InvalidData` for
+  garbage (the client gets dropped).
+- `IHandshake` for a different exchange. `Start` runs when the client connects, `Receive` gets bytes until you set
+  `IsComplete`. Change the key inside `lock (connection.SendLock)`.
 
 ```csharp
-var framer = new ConquerPacketFramer(bigEndianLength: false);
+server.PipelineFactory = c => new PacketPipeline(new MyFramer(), new MyCipher(), new MyHandshake(), maxPacketSize: 8192);
 ```
 
-This implementation is only appropriate when the target protocol uses those exact rules. Verify whether the length includes the header or describes only the payload. If the target differs, implement `CHT.Core.IPacketFramer` and configure CHT with that implementation.
+## Notes on clients I've checked
 
-## Framing and encryption order
+Fill this in as you test things:
 
-Do not infer the correct processing order from the fact that a packet has a length header. Inspect the existing server implementation and verify against captured traffic from the exact client build. Determine whether the header is readable before decryption, whether encryption changes header bytes, and whether cipher state advances per byte, packet, or connection. Keep the proven host-side cryptographic implementation until the integrated path has been tested.
-
-## Revision compatibility record
-
-For each supported client revision, maintain a record containing:
-
-| Item | Verified value |
-|---|---|
-| Client build/revision | Record exact build identifier |
-| Header size | Record bytes |
-| Length byte order | Little-endian / big-endian / custom |
-| Length meaning | Total packet size / payload size / custom |
-| Minimum and maximum packet size | Record observed and enforced limits |
-| Encryption stage | Before framing / after framing / custom |
-| Handshake behavior | Document required exchange |
-| Login/game transfer behavior | Document endpoint and token flow |
-| Integration test result | Pass/fail, date, and test build |
-
-Do not label a revision supported until its framing, encryption, handshake, and end-to-end login path have been tested.
+| Client | Login | Game | Tested |
+| --- | --- | --- | --- |
+| 5065 | XOR, 1 KB max | Blowfish + DH, seal | yes, it's what CO2.1 runs |

@@ -1,107 +1,85 @@
-# CHT — Conquer Hybrid Transport
+# CHT - Conquer Hybrid Transport
 
-CHT is a reusable TCP transport component for Conquer Online server projects. It provides the connection and byte-stream layer while leaving each server's protocol revision, encryption, authentication, player sessions, and gameplay logic under the host application's control.
+A socket layer for Conquer Online private servers. It takes care of accepting connections, reading, the Conquer
+ciphers, splitting the stream into packets and sending stuff back in the right order, so your server code only deals
+with whole decrypted packets.
 
-The intent is to let a server replace its existing socket/receive/send implementation without having to replace its packet handlers or game systems.
+This is the network code from my CO2.1 server (5065 client), pulled out into its own library so other emulators can use
+it. Version 1 was a fresh rewrite that turned out to have a bunch of issues, so v2 goes back to the code that has
+actually been running with players and builds on that.
 
-## Contents
+## What it does
 
-| Path | Purpose |
-|---|---|
-| `src/CHT.Core` | TCP listener, client lifecycle, packet delivery, ordered sending, and configurable limits |
-| `src/CHT.Conquer` | A packet framer for the two-byte total-length header format |
-| `examples/CHT.SampleServer` | Minimal listener demonstrating the public API |
-| `tests/CHT.Tests` | Initial framing and configuration smoke tests |
-| `docs/INTEGRATION.md` | Step-by-step guide for adapting an existing server |
-| `docs/PROTOCOL.md` | Protocol responsibilities and revision compatibility |
+- Accept loop that doesn't die. If accepting breaks somehow, it logs it, retries, and every 30 seconds it connects to
+  its own port to make sure it still works. If it doesn't, it reopens the port.
+- Login cipher, Blowfish CFB64, and the DH key exchange for the 5017+ game server, all built in.
+- Decrypts *before* framing (the cipher covers the length header so it has to be this way) and keeps half packets
+  around until the rest shows up.
+- Handles the client sending its first game packet in the same read as its key packet.
+- Sends go out in the order they were encrypted, even with a bunch of threads sending at once. Partial socket sends
+  get finished instead of cut off.
+- `DisconnectAfterSend` to send a last packet and then hang up without losing it.
+- Per-IP limits, a connections-per-minute block, a total connection cap, idle timeouts. LAN and your own PC are
+  skipped by default so you can test with a few clients.
+- The disconnect event fires once, and never while a packet from that same client is still being handled.
+- 4 KB receive buffer per connection, pooled send buffers.
 
 ## Requirements
 
-- .NET 10 SDK
-- Visual Studio 2022, JetBrains Rider, or the .NET command-line tools
-- A Conquer Online client revision whose packet framing has been independently verified
+- .NET 8 or newer (the libraries build for net8.0 and net10.0)
+- Visual Studio, Rider, or just the `dotnet` command line
 
-## 1. Build the solution
+## Build and test
 
-Open `CHT.sln`, or run these commands from the directory containing it:
-
-```bash
-dotnet restore CHT.sln
+```
 dotnet build CHT.sln -c Release
+dotnet test tests/CHT.Tests -c Release
 ```
 
-## 2. Run the sample server
+The tests run real sockets on 127.0.0.1: split packets, packed reads, the full key exchange (also one byte at a time),
+the login cipher, 8 threads sending at once, a client that stops reading, the connection limits, stop/start of the
+listener, and a few more.
 
-```bash
-dotnet run --project examples/CHT.SampleServer/CHT.SampleServer.csproj
-```
-
-The sample binds to port `5816` on all local interfaces. It prints connection and packet events. It is a transport demonstration only; it is not a complete Conquer Online login or game server. Do not expose it to the public internet as a production service.
-
-## 3. Run the smoke tests
-
-```bash
-dotnet run --project tests/CHT.Tests/CHT.Tests.csproj -c Release
-```
-
-These are initial smoke tests, not a substitute for integration, protocol, concurrency, or load testing.
-
-## 4. Add CHT to an existing server
-
-The easiest starting point is to add project references to `CHT.Core` and `CHT.Conquer`, then follow [`docs/INTEGRATION.md`](docs/INTEGRATION.md). Keep the existing packet handlers and game logic. Replace one network endpoint at a time, beginning with a test listener rather than immediately replacing every login, game, and map connection.
-
-## Minimal setup
+## Quick example
 
 ```csharp
-using System.Net;
-using CHT.Core;
+using CHT;
 using CHT.Conquer;
 
-var options = new ChtServerOptions
+var game = new ChtServer(new ChtServerOptions
 {
+    Name = "Game",
     EndPoint = new IPEndPoint(IPAddress.Any, 5816),
-    PacketFramer = new ConquerPacketFramer(bigEndianLength: false),
-    MaxPacketSize = 16 * 1024,
-    MaxBufferedBytesPerClient = 64 * 1024,
-    MaxPendingSendBytesPerClient = 256 * 1024,
-    ReceiveBufferSize = 16 * 1024,
-    Backlog = 512,
-    NoDelay = true
-};
-
-await using var server = new ChtServer(options);
-
-server.ClientConnected += client =>
-    Console.WriteLine($"Connected: {client.RemoteEndPoint}");
-
-server.PacketReceived += (client, packet) =>
-{
-    // Forward to your existing packet dispatcher.
-    // Copy packet.ToArray() if processing will happen after this callback returns.
-};
-
-server.ClientDisconnected += (client, error) =>
-    Console.WriteLine($"Disconnected: {client.RemoteEndPoint}; {error?.Message}");
-
-await server.StartAsync();
+});
+game.PipelineFactory = c => ConquerPipelines.Game(c);   // starting key, DH exchange, Blowfish, 8 byte seal
+game.OnConnect = c => c.State = new MyPlayer(c);
+game.OnPacket = (c, packet) => MyDispatcher.Handle((MyPlayer)c.State!, packet);
+game.OnDisconnect = c => ((MyPlayer)c.State!).Logout();
+game.Start();
 ```
 
-To send a packet, retain the associated `ChtClient` and call:
+Sending is `client.Send(bytes)`. It encrypts and queues, and returns false if the client is already gone (no
+exceptions to catch when you broadcast to someone who just logged off).
 
-```csharp
-await client.SendAsync(packetBytes);
-```
+There's a runnable demo in `examples/CHT.SampleServer` that opens 9958 and 5816 and prints what comes in.
 
-The queued packet is copied before `SendAsync` returns. Writes for a connection are sent in queue order, including handling partial socket sends.
+## Plugging it into your server
 
-## Important compatibility note
+See [docs/INTEGRATION.md](docs/INTEGRATION.md). Short version: you keep your packet handlers and game code, and swap
+your socket class for `ChtServer` / `ChtConnection`.
 
-The included `ConquerPacketFramer` reads the first two bytes as the **total packet length**, with little-endian byte order by default. That is not a guarantee for every Conquer Online client revision or custom source. Verify the exact client protocol before use. If the header rules differ, implement `IPacketFramer` for that revision. See [`docs/PROTOCOL.md`](docs/PROTOCOL.md).
+## Which clients
 
-## Project status
+| Client | Login port | Game port | Pipeline |
+| --- | --- | --- | --- |
+| 5017 and up (Blowfish + DH) | XOR cipher | Blowfish, key exchange, `TQClient`/`TQServer` seal | `ConquerPipelines.Login` / `ConquerPipelines.Game` |
+| Older (XOR on both ports) | XOR cipher | XOR cipher, no seal | `ConquerPipelines.Login` / `ConquerPipelines.LegacyGame` |
 
-This is an initial standalone package. It is not yet a certified drop-in replacement for all Conquer Online server sources. Build it, run the tests, integrate against a specific client revision, and complete soak/load testing before production use. No compatibility or performance figures are claimed by this release.
+5065 is what I run. The code it came from has been live on that client; this standalone package has the tests above
+but give it a run on your own client before you put players on it. Newer clients that changed the cipher again
+(CAST5 and so on) aren't in here yet, but you can add your own `IStreamCipher` / `IHandshake` without touching the core.
+See [docs/PROTOCOL.md](docs/PROTOCOL.md).
 
 ## License
 
-See `LICENSE` for the license terms. Check that the license is suitable for your intended distribution and preserve required notices when redistributing the package.
+MIT, see `LICENSE`.
