@@ -18,10 +18,13 @@ actually been running with players and builds on that.
 - Handles the client sending its first game packet in the same read as its key packet.
 - Sends go out in the order they were encrypted, even with a bunch of threads sending at once. Partial socket sends
   get finished instead of cut off.
-- `DisconnectAfterSend` to send a last packet and then hang up without losing it.
+- `DisconnectAfterSend` to send a last packet and then hang up without losing it. Whatever the client sends after that is
+  ignored.
 - Per-IP limits, a connections-per-minute block, a total connection cap, idle timeouts. LAN and your own PC are
   skipped by default so you can test with a few clients.
-- The disconnect event fires once, and never while a packet from that same client is still being handled.
+- The disconnect event fires once, never while a packet from that same client is still being handled, and never from
+  inside your own `Send` call.
+- `Shutdown` waits for your disconnect handlers, so players are saved before it returns.
 - 4 KB receive buffer per connection, pooled send buffers.
 
 ## Requirements
@@ -38,7 +41,7 @@ dotnet test tests/CHT.Tests -c Release
 
 The tests run real sockets on 127.0.0.1: split packets, packed reads, the full key exchange (also one byte at a time),
 the login cipher, 8 threads sending at once, a client that stops reading, the connection limits, stop/start of the
-listener, and a few more.
+listener, a client flooding the server, kicks, saving players on shutdown, and a few more.
 
 ## Quick example
 

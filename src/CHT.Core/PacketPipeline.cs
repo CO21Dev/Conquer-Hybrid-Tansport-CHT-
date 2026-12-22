@@ -67,7 +67,7 @@ public sealed class PacketPipeline
                 connection.Disconnect(DisconnectReason.ProtocolViolation, "server: the handshake was refused");
                 return false;
             }
-            if (!handshake.IsComplete || used == length)
+            if (!handshake.IsComplete || used == length || connection.Closing)
                 return connection.Alive;
             //What follows the handshake in the same read is already under the new key (CO2.1 v2.48).
             offset = used;
@@ -110,8 +110,8 @@ public sealed class PacketPipeline
                     break;
                 }
                 handler(connection, data.Slice(0, size));
-                if (!connection.Alive)
-                    return false;
+                if (!connection.Alive || connection.Closing)
+                    return false; // kicked by that packet: the rest of the read doesn't count
                 data = data.Slice(size);
             }
             return true;

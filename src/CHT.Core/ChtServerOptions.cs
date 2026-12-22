@@ -41,6 +41,15 @@ public sealed class ChtServerOptions
     public int ListenCheckSeconds { get; init; } = 30;
     /// <summary>How long <see cref="ChtConnection.DisconnectAfterSend(string?)"/> waits for queued bytes before closing anyway.</summary>
     public TimeSpan FlushTimeout { get; init; } = TimeSpan.FromSeconds(5);
+    /// <summary>
+    /// After the last bytes went out, how long to wait for the client to hang up its side before closing anyway.
+    /// </summary>
+    public TimeSpan CloseTimeout { get; init; } = TimeSpan.FromSeconds(2);
+    /// <summary>
+    /// How long <see cref="ChtServer.Shutdown"/> waits for <see cref="ChtServer.OnDisconnect"/> handlers that are still
+    /// running (saving players) once every connection is closed.
+    /// </summary>
+    public TimeSpan ShutdownSaveTimeout { get; init; } = TimeSpan.FromSeconds(30);
     /// <summary>Send small packets at once instead of waiting to fill a segment (CO2.1: on).</summary>
     public bool NoDelay { get; init; } = true;
     /// <summary>Where log lines go.</summary>
@@ -58,5 +67,7 @@ public sealed class ChtServerOptions
         if (ReceiveTimeoutSeconds < 0) throw new ArgumentOutOfRangeException(nameof(ReceiveTimeoutSeconds));
         if (ListenCheckSeconds < 0) throw new ArgumentOutOfRangeException(nameof(ListenCheckSeconds));
         if (FlushTimeout <= TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(FlushTimeout));
+        if (CloseTimeout <= TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(CloseTimeout));
+        if (ShutdownSaveTimeout < TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(ShutdownSaveTimeout));
     }
 }

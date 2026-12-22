@@ -94,8 +94,9 @@ game.OnPacket = (c, packet) =>
 };
 ```
 
-`OnDisconnect` runs once per connection, after any packet from that client that was being handled has finished. It can
-run on any thread though, so post your logout/save to the game loop the same way.
+`OnDisconnect` runs once per connection, after any packet from that client that was being handled has finished. It always
+runs on a thread pool thread, never inside your `Send` or `Disconnect` call, so it can take your world lock without hanging
+the game loop. That also means the logout happens a moment after `Disconnect()` returns, not during it.
 
 ## 6. Sending
 
@@ -147,6 +148,10 @@ c.DisconnectAfterSend("server: kicked by GM");  // send what's queued, then clos
 Use `DisconnectAfterSend` when you want the client to actually see your last packet (a kick message, "server is
 full", that kind of thing). It gives up and closes anyway after `FlushTimeout` (5 seconds).
 
+From that call on, anything the client sends is thrown away, so a kicked player can't keep doing stuff. Once your last
+packet is out, CHT waits up to `CloseTimeout` (2 seconds) for the client to hang up and then closes. `OnDisconnect` comes
+after that. If you want the player out of the world right away, do it when you kick.
+
 `c.Reason` and `c.CloseReason` tell you why a connection closed, handy for your logs.
 
 ## 9. Limits and bans
@@ -173,7 +178,13 @@ game.Start();                              // open the port again
 game.Shutdown(TimeSpan.FromSeconds(5));    // flush everyone, close, wait for them
 ```
 
-Save your players in `OnDisconnect` and `Shutdown` covers it.
+Save your players in `OnDisconnect` and `Shutdown` covers it: it waits for those handlers to finish, up to
+`ShutdownSaveTimeout` (30 seconds). It returns false if someone had to be cut off or a save didn't finish in time, and logs
+the second one.
+
+Two things to watch for. If `OnDisconnect` only queues the save on your game loop, let the loop finish its queue before you
+exit. And don't call `Shutdown` from a packet handler or while holding a lock your `OnDisconnect` needs, because it would
+be waiting for itself.
 
 ## Before you go live
 

@@ -13,8 +13,9 @@ public class ChtConnection
     private readonly object _sendGate = new();
     private readonly Queue<SendState> _sendQueue = new();
     private bool _sending;
-    private int _pendingSend, _inFlight, _closing, _receiving, _raised, _reasonSet, _alive = 1;
-    private Timer? _flushTimer;
+    private int _pendingSend, _inFlight, _closing, _raised, _reasonSet, _alive = 1;
+    private int _busy = 1; // 1 while OnConnect or a read is being handled. starts at 1 because the server sets us up first
+    private Timer? _closeTimer;
     private long _lastReceived = Environment.TickCount64;
 
     // what a send in progress needs when it finishes. follows a batch while it goes out in pieces.
@@ -70,6 +71,9 @@ public class ChtConnection
     /// <summary>True until the connection closes.</summary>
     public bool Alive => Volatile.Read(ref _alive) == 1;
 
+    // DisconnectAfterSend was called: no new sends, and nothing the client sends counts anymore
+    internal bool Closing => Volatile.Read(ref _closing) != 0;
+
     /// <summary>Why the connection closed, once it has.</summary>
     public DisconnectReason Reason { get; private set; }
 
@@ -91,52 +95,86 @@ public class ChtConnection
     /// <summary>True while a send is still with the socket.</summary>
     public bool SendInFlight => Volatile.Read(ref _inFlight) > 0;
 
-    /// <summary>Called on a network thread each time the last send in flight finishes.</summary>
+    /// <summary>
+    /// Called each time the last send in flight finishes. This can happen inside your own <see cref="Send"/> call (the
+    /// socket often takes the bytes right away), so don't wait on game locks in here.
+    /// </summary>
     public Action? SendDrained { get; set; }
 
     /// <summary>Milliseconds since the client last sent anything.</summary>
     public long MillisecondsSinceReceive => Environment.TickCount64 - Interlocked.Read(ref _lastReceived);
 
     #region Receive
-    internal void BeginReceive()
+    // the server calls this when OnConnect is done and reading can start
+    internal void SetupDone()
+    {
+        NotBusy();
+        if (Alive) BeginReceive();
+    }
+
+    private void BeginReceive()
     {
         try
         {
-            Socket!.BeginReceive(_buffer, 0, _buffer.Length, SocketFlags.None, _receiveCallback, null);
+            // a read that finishes right away (data was already waiting) is handled here in the loop. doing it in the
+            // callback nests one read inside the next, and a client that floods us runs the thread out of stack
+            while (true)
+            {
+                var result = Socket!.BeginReceive(_buffer, 0, _buffer.Length, SocketFlags.None, _receiveCallback, null);
+                if (!result.CompletedSynchronously || !HandleReceive(result))
+                    return;
+            }
         }
         catch (SocketException) { Closed(DisconnectReason.Remote, null); }
         catch (ObjectDisposedException) { Closed(DisconnectReason.Remote, null); }
+        catch (Exception e)
+        {
+            // anything escaping a socket callback would kill the process
+            _server?.Options.Log.Error("ERROR IN RECEIVE FROM " + this, e);
+            Disconnect(DisconnectReason.HandlerError, "server: could not read from the client");
+        }
     }
 
     private void Receive(IAsyncResult result)
     {
+        if (result.CompletedSynchronously)
+            return; // the loop in BeginReceive has this one
+        if (HandleReceive(result))
+            BeginReceive();
+    }
+
+    // finishes one read and hands the bytes on. true when the next read should start
+    private bool HandleReceive(IAsyncResult result)
+    {
         var server = _server;
-        if (Socket == null || server == null) return;
+        if (Socket == null || server == null) return false;
         try
         {
             var length = Socket.EndReceive(result, out var error);
-            if (!Alive) return;
+            if (!Alive) return false;
             if (error != SocketError.Success || length <= 0)
             {
                 // a failed read closes at once instead of hanging until some ping timeout
                 Closed(DisconnectReason.Remote, null);
-                return;
+                return false;
             }
             Interlocked.Exchange(ref _lastReceived, Environment.TickCount64);
             Interlocked.Add(ref server.Counters._bytesIn, length);
+            if (Closing)
+                return true; // on its way out: read and throw away until the client hangs up (see FinishClose)
             // the next read only starts after this one is handled, so working on _buffer in place is safe
-            Interlocked.Exchange(ref _receiving, 1);
+            Interlocked.Exchange(ref _busy, 1);
             try
             {
-                server.HandleRead(this, _buffer, length);
+                // look again now that we're marked busy: it could have closed (and told the host) just before that
+                if (Alive)
+                    server.HandleRead(this, _buffer, length);
             }
             finally
             {
-                Interlocked.Exchange(ref _receiving, 0);
-                if (!Alive) TryRaiseClosed();
+                NotBusy();
             }
-            if (Alive)
-                BeginReceive();
+            return Alive;
         }
         catch (SocketException) { Closed(DisconnectReason.Remote, null); }
         catch (ObjectDisposedException) { Closed(DisconnectReason.Remote, null); }
@@ -146,6 +184,13 @@ public class ChtConnection
             server.Options.Log.Error("ERROR IN RECEIVE FROM " + this, e);
             Disconnect(DisconnectReason.HandlerError, "server: error handling data from the client");
         }
+        return false;
+    }
+
+    private void NotBusy()
+    {
+        Interlocked.Exchange(ref _busy, 0);
+        if (!Alive) TryRaiseClosed();
     }
     #endregion
 
@@ -158,7 +203,7 @@ public class ChtConnection
     /// <param name="count">How many packets are in <paramref name="packets"/> (for the counters only).</param>
     public bool Send(ReadOnlySpan<byte> packets, int count = 1)
     {
-        if (packets.IsEmpty || !Alive || Volatile.Read(ref _closing) != 0)
+        if (packets.IsEmpty || !Alive || Closing)
             return false;
         lock (SendLock)
         {
@@ -178,13 +223,20 @@ public class ChtConnection
     public virtual bool SendRaw(byte[] buffer, int length, int packets, bool pooled)
     {
         var server = _server;
-        if (!Alive || Volatile.Read(ref _closing) != 0 || server == null)
+        if (!Alive || Closing || server == null)
         {
             if (pooled) ArrayPool<byte>.Shared.Return(buffer);
             return false;
         }
         var state = new SendState { Data = buffer, Length = length, Pooled = pooled ? buffer : null };
         Interlocked.Increment(ref _inFlight); // before BeginSend: it can finish before it returns
+        if (Closing)
+        {
+            // DisconnectAfterSend got in between. either it saw us in flight and left the closing to us, or we see it here
+            if (pooled) ArrayPool<byte>.Shared.Return(buffer);
+            if (Interlocked.Decrement(ref _inFlight) == 0) FinishClose();
+            return false;
+        }
         if (Interlocked.Add(ref _pendingSend, length) > server.Options.MaxPendingSendBytes)
         {
             Interlocked.Add(ref _pendingSend, -length);
@@ -289,7 +341,7 @@ public class ChtConnection
                     try { drained(); }
                     catch (Exception e) { _server?.Options.Log.Error("ERROR AFTER SEND TO " + this, e); }
                 }
-                if (Volatile.Read(ref _closing) != 0)
+                if (Closing)
                     FinishClose();
             }
             SendState next;
@@ -331,8 +383,8 @@ public class ChtConnection
 
     /// <summary>
     /// Stops taking new sends, lets everything already queued go out, then closes. Use it to send a last packet (a
-    /// kick message, a server-full answer) and hang up. If the client won't take the bytes within
-    /// <see cref="ChtServerOptions.FlushTimeout"/> it is closed anyway.
+    /// kick message, a server-full answer) and hang up. Anything the client sends from here on is ignored. If the client
+    /// won't take the bytes within <see cref="ChtServerOptions.FlushTimeout"/> it is closed anyway.
     /// </summary>
     public void DisconnectAfterSend(string? why = null) => DisconnectAfterSend(DisconnectReason.Host, why);
 
@@ -342,18 +394,36 @@ public class ChtConnection
         if (!Alive || Interlocked.Exchange(ref _closing, 1) != 0)
             return;
         SetReason(reason, why);
-        var timeout = _server?.Options.FlushTimeout ?? TimeSpan.FromSeconds(5);
-        _flushTimer = new Timer(_ => Disconnect(reason, why), null, timeout, Timeout.InfiniteTimeSpan);
+        Volatile.Write(ref _closeTimer, new Timer(_ => Disconnect(reason, why), null, Timeout.Infinite, Timeout.Infinite));
+        CloseWithin(_server?.Options.FlushTimeout ?? TimeSpan.FromSeconds(5));
+        if (!Alive)
+            _closeTimer!.Dispose(); // it closed while we were making the timer
         if (!SendInFlight)
             FinishClose();
     }
 
+    // every byte is with the kernel now, so say goodbye (FIN) but keep reading until the client hangs up too. closing with
+    // unread data sends a reset instead, and Windows can then throw away the last packet before the client reads it
     private void FinishClose()
     {
-        // every byte is with the kernel now. Shutdown(Send) sends FIN after them; Close lets the kernel finish in the background
-        try { Socket?.Shutdown(SocketShutdown.Send); } catch (Exception) { }
-        try { Socket?.Close(); } catch (Exception) { }
-        Closed(Reason, CloseReason);
+        if (Socket == null)
+        {
+            Closed(Reason, CloseReason);
+            return;
+        }
+        try { Socket.Shutdown(SocketShutdown.Send); }
+        catch (Exception)
+        {
+            Closed(Reason, CloseReason);
+            return;
+        }
+        CloseWithin(_server?.Options.CloseTimeout ?? TimeSpan.FromSeconds(2));
+    }
+
+    private void CloseWithin(TimeSpan time)
+    {
+        try { Volatile.Read(ref _closeTimer)?.Change(time, Timeout.InfiniteTimeSpan); }
+        catch (ObjectDisposedException) { } // closed already
     }
 
     // runs once however many threads notice the dead socket
@@ -362,7 +432,7 @@ public class ChtConnection
         if (Interlocked.Exchange(ref _alive, 0) == 0)
             return;
         SetReason(reason, why);
-        _flushTimer?.Dispose();
+        Volatile.Read(ref _closeTimer)?.Dispose();
         try { Socket?.Close(); } catch (Exception) { }
         TryRaiseClosed();
     }
@@ -379,8 +449,8 @@ public class ChtConnection
     // cleans up a player while one of its packets is still running
     private void TryRaiseClosed()
     {
-        if (Volatile.Read(ref _receiving) != 0)
-            return; // the receive thread raises it when it's done
+        if (Volatile.Read(ref _busy) != 0)
+            return; // whoever is busy with it raises it when they're done
         if (Interlocked.Exchange(ref _raised, 1) == 0)
             _server?.ConnectionClosed(this);
     }

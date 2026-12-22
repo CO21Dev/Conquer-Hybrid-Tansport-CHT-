@@ -19,6 +19,7 @@ public sealed class ChtServer : IDisposable
     private readonly ConcurrentDictionary<int, byte> _probePorts = new();
     private Timer? _idleTimer, _listenTimer, _retryTimer;
     private int _checkingIdle, _checkingListen, _listenFailures;
+    private int _disconnecting; // OnDisconnect calls that are queued or running
     private long _lastAcceptTicks = DateTime.UtcNow.Ticks;
 
     /// <summary>Creates a server. Nothing listens until <see cref="Start"/>.</summary>
@@ -70,8 +71,8 @@ public sealed class ChtServer : IDisposable
     public Action<ChtConnection, byte[], int>? OnReceive { get; set; }
 
     /// <summary>
-    /// Called once per connection when it closes, after any packet of it that was being handled has finished. Can run
-    /// on any thread, so post heavy cleanup to your game loop. <see cref="ChtConnection.Reason"/> says why.
+    /// Called once per connection when it closes, after any packet of it that was being handled has finished. Always runs on
+    /// a thread pool thread, never inside your Send or Disconnect call. <see cref="ChtConnection.Reason"/> says why.
     /// </summary>
     public Action<ChtConnection>? OnDisconnect { get; set; }
 
@@ -105,20 +106,37 @@ public sealed class ChtServer : IDisposable
     }
 
     /// <summary>
-    /// Stops accepting, asks every connection to flush and close, and waits up to <paramref name="timeout"/> for them to go.
-    /// Returns true when all of them closed in time.
+    /// Stops accepting, asks every connection to flush and close, and gives them up to <paramref name="timeout"/> before
+    /// cutting them off. Then waits for every <see cref="OnDisconnect"/> to finish, so players are saved when this returns
+    /// (at most <see cref="ChtServerOptions.ShutdownSaveTimeout"/>). Returns true when all of that got done.
     /// </summary>
+    /// <remarks>
+    /// Don't call it from a packet or disconnect handler, or while holding a lock OnDisconnect needs: it would be waiting
+    /// for itself.
+    /// </remarks>
     public bool Shutdown(TimeSpan timeout)
     {
         Stop();
         foreach (var c in _connections.Keys)
             c.DisconnectAfterSend(DisconnectReason.Shutdown, "server: shutting down");
-        var until = Environment.TickCount64 + (long)timeout.TotalMilliseconds;
-        while (!_connections.IsEmpty && Environment.TickCount64 < until)
-            Thread.Sleep(20);
+        var inTime = WaitUntil(() => _connections.IsEmpty, timeout);
         foreach (var c in _connections.Keys)
             c.Disconnect(DisconnectReason.Shutdown, "server: shutting down");
-        return _connections.IsEmpty;
+        if (WaitUntil(() => _connections.IsEmpty && Volatile.Read(ref _disconnecting) == 0, Options.ShutdownSaveTimeout))
+            return inTime;
+        Options.Log.Event(Options.Name + ": shut down with " + (_connections.Count + Volatile.Read(ref _disconnecting)) + " OnDisconnect calls not finished.");
+        return false;
+    }
+
+    private static bool WaitUntil(Func<bool> done, TimeSpan timeout)
+    {
+        var until = Environment.TickCount64 + (long)timeout.TotalMilliseconds;
+        while (!done())
+        {
+            if (Environment.TickCount64 >= until) return false;
+            Thread.Sleep(10);
+        }
+        return true;
     }
 
     /// <summary>Shuts down (5 second flush) and frees the timers.</summary>
@@ -178,14 +196,23 @@ public sealed class ChtServer : IDisposable
     #endregion
 
     #region Accept
-    private void BeginAccept()
+    // on a pool thread because the callers hold _listenLock, and with a crowd waiting the loop can take a while
+    private void BeginAccept() => ThreadPool.UnsafeQueueUserWorkItem(_ => AcceptLoop(), null);
+
+    private void AcceptLoop()
     {
         // the listener is passed along so a callback from an old socket never touches a new one
         var listener = _socket;
         if (listener == null || _stopped) return;
         try
         {
-            listener.BeginAccept(Accept, listener);
+            // same as BeginReceive in ChtConnection: accepts that finish right away are handled in the loop, not nested
+            while (true)
+            {
+                var result = listener.BeginAccept(Accept, listener);
+                if (!result.CompletedSynchronously || !FinishAccept(result))
+                    return;
+            }
         }
         catch (ObjectDisposedException)
         {
@@ -194,7 +221,7 @@ public sealed class ChtServer : IDisposable
         catch (Exception e)
         {
             Options.Log.Error(Options.Name + ": could not wait for new connections (trying again in 1 s)", e);
-            var timer = new Timer(_ => { if (CanAccept(listener)) BeginAccept(); }, null, 1000, Timeout.Infinite);
+            var timer = new Timer(_ => { if (CanAccept(listener)) AcceptLoop(); }, null, 1000, Timeout.Infinite);
             Interlocked.Exchange(ref _retryTimer, timer)?.Dispose();
         }
     }
@@ -202,6 +229,13 @@ public sealed class ChtServer : IDisposable
     private bool CanAccept(Socket listener) => !_stopped && listener == _socket;
 
     private void Accept(IAsyncResult result)
+    {
+        if (!result.CompletedSynchronously && FinishAccept(result))
+            AcceptLoop();
+    }
+
+    // takes one new connection. true when the next accept should start
+    private bool FinishAccept(IAsyncResult result)
     {
         var listener = (Socket)result.AsyncState!;
         Socket? socket = null;
@@ -212,17 +246,23 @@ public sealed class ChtServer : IDisposable
         catch (ObjectDisposedException)
         {
             if (CanAccept(listener)) ThreadPool.QueueUserWorkItem(_ => Reopen("the listening socket was closed"));
-            return;
+            return false;
         }
         catch (SocketException) { } // normal: the client gave up before we picked it up
         catch (Exception e) { Options.Log.Error("ERROR FINISHING ACCEPT ON " + Options.Name, e); }
 
-        // wait for the next one straight away, before setting this one up (a key exchange takes a moment and a
-        // crowd coming back after a restart shouldn't queue behind it)
-        if (CanAccept(listener)) BeginAccept();
-        if (socket == null) return;
-        Interlocked.Exchange(ref _lastAcceptTicks, DateTime.UtcNow.Ticks);
+        if (socket != null)
+        {
+            Interlocked.Exchange(ref _lastAcceptTicks, DateTime.UtcNow.Ticks);
+            // set it up on another thread and go straight back for the next one (a key exchange takes a moment and a
+            // crowd coming back after a restart shouldn't queue behind it)
+            ThreadPool.UnsafeQueueUserWorkItem(SetUp, socket, false);
+        }
+        return CanAccept(listener);
+    }
 
+    private void SetUp(Socket socket)
+    {
         // read the address once. after a reset RemoteEndPoint throws, so every later check uses this copy
         IPEndPoint? remote;
         try { remote = socket.RemoteEndPoint as IPEndPoint; }
@@ -254,14 +294,17 @@ public sealed class ChtServer : IDisposable
             Interlocked.Increment(ref Counters._accepted);
             OnConnect?.Invoke(connection);
             connection.Pipeline?.Handshake?.Start(connection);
-            connection.BeginReceive();
+            connection.SetupDone();
         }
         catch (Exception e)
         {
             if (e is not SocketException and not ObjectDisposedException)
                 Options.Log.Error("ERROR ACCEPTING CONNECTION ON " + Options.Name, e);
             if (connection != null)
+            {
                 connection.Disconnect(DisconnectReason.HandlerError, "server: the connection could not be set up");
+                connection.SetupDone();
+            }
             else
                 Guard.Release(countedIp, countedTotal);
             try { socket.Close(); } catch (Exception) { }
@@ -287,12 +330,20 @@ public sealed class ChtServer : IDisposable
 
     internal void ConnectionClosed(ChtConnection connection)
     {
+        Interlocked.Increment(ref _disconnecting); // before it leaves the list, so Shutdown always sees one or the other
         _connections.TryRemove(connection, out _);
         if (Interlocked.Exchange(ref connection.Released, 1) == 0)
         {
             Guard.Release(connection.CountedIp, connection.CountedTotal);
             Interlocked.Decrement(ref Counters._connections);
         }
+        // never call the host from here: a failed send gets us here inside Send, with SendLock and maybe the host's own
+        // locks held, and an OnDisconnect that wants one of those would hang both threads
+        ThreadPool.UnsafeQueueUserWorkItem(RaiseDisconnect, connection, false);
+    }
+
+    private void RaiseDisconnect(ChtConnection connection)
+    {
         try
         {
             OnDisconnect?.Invoke(connection);
@@ -300,6 +351,10 @@ public sealed class ChtServer : IDisposable
         catch (Exception e)
         {
             Options.Log.Error("ERROR DISCONNECTING " + connection, e);
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _disconnecting);
         }
     }
     #endregion
@@ -315,7 +370,7 @@ public sealed class ChtServer : IDisposable
             var cutoff = DateTime.UtcNow.AddSeconds(-Options.IdleSeconds);
             foreach (var c in _connections.Keys)
             {
-                if (!c.Alive) { _connections.TryRemove(c, out _); continue; }
+                if (!c.Alive) continue; // it takes itself off the list once its last packet is handled
                 if (timeoutMs > 0 && c.MillisecondsSinceReceive > timeoutMs)
                 {
                     c.Disconnect(DisconnectReason.Idle, "server: nothing received for " + Options.ReceiveTimeoutSeconds + " s");
